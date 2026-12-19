@@ -3,7 +3,7 @@ import pandas as pd
 
 # Etapa de extraccion
 
-# 1. Definimos la ruta del archivo genérico dentro de tu carpeta invisible
+# 1. Definicion de ruta (esta carpeta siempre tiene que ser invisible por sueguridad).
 archivo_excel = "data/resumen.xlsx"
 
 print("="*45)
