@@ -4,6 +4,9 @@ import os
 import mysql.connector
 from dotenv import load_dotenv
 from datetime import datetime
+import webbrowser
+import urllib.parse
+
 
 # Carga las variables del archivo .env en la memoria
 load_dotenv()
@@ -423,13 +426,132 @@ def cargar_datos_mysql(df_compras, fecha_cierre, fecha_vencimiento):
         cursor.close()
         conexion.close()
 
+def generar_reportes_whatsapp(fecha_cierre, modo_prueba=True):
+    conexion = conectar_mysql()
+    if not conexion:
+        return
 
-# --- LLAMADA AL FINAL DE TU SCRIPT ---
+    cursor = conexion.cursor()
+    fecha_cierre_sql = formatear_fecha_sql(fecha_cierre)
+
+    try:
+        print(f"\n📲 Generando reportes de WhatsApp para el cierre {fecha_cierre}...")
+
+        # Traemos también el teléfono de la tabla personas
+        query = """
+            SELECT 
+                p.nombre,
+                p.telefono,
+                f.fecha_vencimiento,
+                df.comercio,
+                df.cuotas,
+                ga.monto_pesos_asignado,
+                ga.monto_dolares_asignado
+            FROM personas p
+            INNER JOIN gastos_asignados ga ON p.id_persona = ga.id_persona
+            INNER JOIN detalles_factura df ON ga.id_detalle = df.id_detalle
+            INNER JOIN facturas f ON df.id_factura = f.id_factura
+            WHERE f.fecha_cierre = %s
+            ORDER BY p.nombre, df.fecha_compra;
+        """
+        cursor.execute(query, (fecha_cierre_sql,))
+        resultados = cursor.fetchall()
+
+        if not resultados:
+            print("⚠️ No se encontraron gastos asignados para esa fecha de cierre.")
+            return
+
+        # Agrupamos los resultados en un diccionario por persona
+        reportes = {}
+        vencimiento_str = ""
+
+        for nombre, telefono, vencimiento, comercio, cuotas, pesos, dolares in resultados:
+            if not vencimiento_str:
+                vencimiento_str = vencimiento.strftime("%d/%m/%Y")
+
+            if nombre not in reportes:
+                reportes[nombre] = {
+                    "telefono": telefono,
+                    "items": [],
+                    "total_pesos": 0.0,
+                    "total_dolares": 0.0
+                }
+
+            reportes[nombre]["items"].append({
+                "comercio": comercio,
+                "cuotas": cuotas,
+                "pesos": float(pesos),
+                "dolares": float(dolares)
+            })
+            reportes[nombre]["total_pesos"] += float(pesos)
+            reportes[nombre]["total_dolares"] += float(dolares)
+
+        # Iteramos cada persona para armar y abrir el mensaje
+        for persona, datos in reportes.items():
+            # 🔒 SEGURO DE PRUEBA: Si está activado, salta a todos menos a vos
+            if modo_prueba and persona.lower() != "leandro":
+                continue
+
+            print("\n" + "="*45)
+            print(f"📤 PREPARANDO MENSAJE PARA: {persona.upper()}")
+            print("="*45)
+            
+            mensaje = f"📋 *Resumen de Tarjeta - {persona}*\n"
+            mensaje += f"📅 *Vencimiento:* {vencimiento_str}\n"
+            mensaje += "-----------------------------------\n"
+            
+            for item in datos["items"]:
+                cuota_txt = f" ({item['cuotas']})" if item['cuotas'] and item['cuotas'] != "1 de 1" else ""
+                if item["pesos"] != 0:
+                    mensaje += f"• {item['comercio']}{cuota_txt}: ${item['pesos']:,.2f}\n"
+                if item["dolares"] != 0:
+                    mensaje += f"• {item['comercio']}{cuota_txt}: U$S {item['dolares']:,.2f}\n"
+            
+            mensaje += "-----------------------------------\n"
+            mensaje += f"💰 *Total Pesos:* ${datos['total_pesos']:,.2f}\n"
+            
+            if datos["total_dolares"] > 0:
+                mensaje += f"💵 *Total Dólares:* U$S {datos['total_dolares']:,.2f}\n"
+                
+            print(mensaje)
+
+            # Apertura directa en WhatsApp Desktop
+            telefono_destino = datos["telefono"]
+            if telefono_destino:
+                mensaje_codificado = urllib.parse.quote(mensaje)
+                url_desktop = f"whatsapp://send?phone={telefono_destino}&text={mensaje_codificado}"
+                
+                input(f"👉 Presioná ENTER en la consola para abrir el chat de {persona} en WhatsApp Desktop...")
+                webbrowser.open(url_desktop)
+            else:
+                print(f"⚠️ {persona} no tiene un teléfono cargado en MySQL. No se puede abrir WhatsApp.")
+
+    except mysql.connector.Error as err:
+        print(f"❌ Error al generar reportes: {err}")
+    finally:
+        cursor.close()
+        conexion.close()
+
+
+
+
+# -Prueba--
 #cargar_datos_mysql(df_compras)
 
 
 # --- EJECUCIÓN AUTOMÁTICA DE FECHAS Y CARGA ---
+#cierre_excel, vencimiento_excel = extraer_fechas_resumen(hoja)
+#print(f"\n📅 Fechas detectadas automáticamente -> Cierre: {cierre_excel} | Vencimiento: {vencimiento_excel}")
+
+#cargar_datos_mysql(df_compras, cierre_excel, vencimiento_excel)
+
+# --- Lanzadores que se yo ---
 cierre_excel, vencimiento_excel = extraer_fechas_resumen(hoja)
-print(f"\n📅 Fechas detectadas automáticamente -> Cierre: {cierre_excel} | Vencimiento: {vencimiento_excel}")
+print(f"\n📅 Fechas detectadas -> Cierre: {cierre_excel} | Vencimiento: {vencimiento_excel}")
 
 cargar_datos_mysql(df_compras, cierre_excel, vencimiento_excel)
+generar_reportes_whatsapp(cierre_excel, modo_prueba=False)
+
+
+
+
