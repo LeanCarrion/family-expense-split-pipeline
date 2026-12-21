@@ -1,5 +1,14 @@
 import openpyxl
 import pandas as pd
+import os
+import mysql.connector
+from dotenv import load_dotenv
+from datetime import datetime
+
+# Carga las variables del archivo .env en la memoria
+load_dotenv()
+
+
 
 # Obligamos a Pandas a mostrar TODAS las columnas sin poner "..."
 pd.set_option('display.max_columns', None)
@@ -253,3 +262,174 @@ df_detalle_final, df_totales_pagar = calcular_saldos_reales(df_compras)
 
 print("\n💰 TOTALES REALES A PAGAR POR PERSONA:")
 print(df_totales_pagar)
+
+# Esto es solo para probar la conexion luego si me acuerdo lo saco jajaja Me voy a olvidar seguro
+def conectar_mysql():
+    try:
+        conexion = mysql.connector.connect(
+            host=os.getenv("DB_HOST"),
+            user=os.getenv("DB_USER"),
+            password=os.getenv("DB_PASSWORD"),
+            database=os.getenv("DB_NAME")
+        )
+        if conexion.is_connected():
+            print("\n🔌 ¡Conexión exitosa a MySQL!")
+            return conexion
+    except mysql.connector.Error as err:
+        print(f"\n❌ Error al conectar a MySQL: {err}")
+        return None
+
+# Prueba rápida
+conn = conectar_mysql()
+if conn:
+    conn.close()
+
+
+#TOdo lo que sigue es para la carga (Load) -------------------------------
+
+def formatear_fecha_sql(fecha_str):
+    # Convierte '24/09/2026' a '2026-09-24' para que MySQL no tire error
+    try:
+        return datetime.strptime(str(fecha_str).strip(), "%d/%m/%Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return "2026-01-01" # Fecha de respaldo por si viene algún texto raro
+
+#para evitar problemas de fechas
+def extraer_fechas_resumen(hoja):
+    filas = list(hoja.iter_rows(values_only=True))
+    
+    for i, fila in enumerate(filas):
+        # Buscamos el encabezado "Fecha de cierre" en la primera columna
+        if fila and fila[0] is not None and "Fecha de cierre" in str(fila[0]):
+            # Los valores reales siempre están en la fila siguiente (i + 1)
+            fila_valores = filas[i + 1]
+            cierre = str(fila_valores[0]).strip()
+            vencimiento = str(fila_valores[1]).strip()
+            return cierre, vencimiento
+            
+    raise ValueError("No se encontraron las fechas de cierre y vencimiento en el Excel.")
+
+def formatear_fecha_sql(fecha_valor):
+    # Si openpyxl ya la leyó como objeto fecha (datetime), la formateamos directo
+    if isinstance(fecha_valor, datetime):
+        return fecha_valor.strftime("%Y-%m-%d")
+    
+    # Si vino como texto ('24/09/2026'), la convertimos
+    try:
+        # Por si viene con hora pegada ('2026-09-24 00:00:00')
+        texto_limpio = str(fecha_valor).strip().split(" ")[0]
+        if "-" in texto_limpio:
+            return texto_limpio
+        return datetime.strptime(texto_limpio, "%d/%m/%Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return "2026-01-01"
+
+
+def cargar_datos_mysql(df_compras, fecha_cierre, fecha_vencimiento):
+    conexion = conectar_mysql()
+    if not conexion:
+        return
+
+    cursor = conexion.cursor()
+
+    try:
+        print("\n💾 Iniciando carga de datos en MySQL...")
+
+        # 1. Mapeamos IDs reales desde la base de datos (Personas y Tarjetas)
+        cursor.execute("SELECT id_persona, nombre FROM personas")
+        mapa_personas = {nombre.title(): id_p for id_p, nombre in cursor.fetchall()}
+
+        cursor.execute("SELECT id_tarjeta, ultimos_numeros, id_persona FROM tarjetas")
+        mapa_tarjetas = {}
+        dueno_por_defecto = {}
+        for id_t, num, id_p in cursor.fetchall():
+            mapa_tarjetas[num] = id_t
+            dueno_por_defecto[num] = id_p
+
+        # 2. Insertamos la Factura (Cabecera del mes)
+                # --- PASO 1.5: VALIDACIÓN DE IDEMPOTENCIA (Evitar duplicados) ---
+        fecha_cierre_sql = formatear_fecha_sql(fecha_cierre)
+        
+        cursor.execute("SELECT id_factura FROM facturas WHERE fecha_cierre = %s", (fecha_cierre_sql,))
+        factura_existente = cursor.fetchone()
+
+        if factura_existente:
+            print(f"\n⚠️ AVISO: La factura con cierre {fecha_cierre} ya fue cargada previamente (ID #{factura_existente[0]}).")
+            print("🛑 Abortando carga para evitar duplicar datos en la base.")
+            return # Corta la ejecución de la función de forma limpia y segura
+
+        sql_factura = "INSERT INTO facturas (fecha_cierre, fecha_vencimiento) VALUES (%s, %s)"
+        cursor.execute(sql_factura, (formatear_fecha_sql(fecha_cierre), formatear_fecha_sql(fecha_vencimiento)))
+        id_factura_actual = cursor.lastrowid # Capturamos el ID que acaba de crear MySQL
+
+        # 3. Recorremos cada compra limpia para insertarla junto con sus asignaciones
+        for _, fila in df_compras.iterrows():
+            tarjeta_num = fila["Tarjeta"]
+            id_tarjeta = mapa_tarjetas.get(tarjeta_num)
+            
+            if not id_tarjeta:
+                print(f"⚠️ Tarjeta {tarjeta_num} no encontrada en la base. Saltando fila...")
+                continue
+
+            # Insertamos en detalles_factura
+            sql_detalle = """
+                INSERT INTO detalles_factura 
+                (id_factura, id_tarjeta, fecha_compra, comercio, cuotas, comprobante, monto_pesos, monto_dolares)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """
+            valores_detalle = (
+                id_factura_actual,
+                id_tarjeta,
+                formatear_fecha_sql(fila["Fecha"]),
+                fila["Comercio"],
+                fila["Cuotas"],
+                fila["Comprobante"],
+                fila["Pesos"],
+                fila["Dólares"]
+            )
+            cursor.execute(sql_detalle, valores_detalle)
+            id_detalle_actual = cursor.lastrowid # Capturamos el ID de esta compra
+
+            # 4. Calculamos y guardamos quién paga esta compra en gastos_asignados
+            asignacion = fila.get("Asignar_A", "")
+            if asignacion != "":
+                nombres = [n.strip().title() for n in asignacion.split(",") if n.strip() != ""]
+                ids_pagadores = [mapa_personas[n] for n in nombres if n in mapa_personas]
+            else:
+                # Si la columna G estaba vacía, paga el dueño natural de la tarjeta
+                ids_pagadores = [dueno_por_defecto[tarjeta_num]]
+
+            cantidad = len(ids_pagadores)
+            if cantidad > 0:
+                pesos_div = round(fila["Pesos"] / cantidad, 2)
+                dolares_div = round(fila["Dólares"] / cantidad, 2)
+
+                sql_asignado = """
+                    INSERT INTO gastos_asignados 
+                    (id_detalle, id_persona, monto_pesos_asignado, monto_dolares_asignado)
+                    VALUES (%s, %s, %s, %s)
+                """
+                for id_pagador in ids_pagadores:
+                    cursor.execute(sql_asignado, (id_detalle_actual, id_pagador, pesos_div, dolares_div))
+
+        # Confirmamos toda la transacción junta
+        conexion.commit()
+        print(f"✅ ¡Éxito total! Se guardó la factura #{id_factura_actual} con {len(df_compras)} movimientos y sus divisiones.")
+
+    except mysql.connector.Error as err:
+        conexion.rollback() # Si algo falla a mitad de camino, deshace todo para no dejar datos a medias
+        print(f"❌ Error durante la carga (se hizo rollback): {err}")
+    finally:
+        cursor.close()
+        conexion.close()
+
+
+# --- LLAMADA AL FINAL DE TU SCRIPT ---
+#cargar_datos_mysql(df_compras)
+
+
+# --- EJECUCIÓN AUTOMÁTICA DE FECHAS Y CARGA ---
+cierre_excel, vencimiento_excel = extraer_fechas_resumen(hoja)
+print(f"\n📅 Fechas detectadas automáticamente -> Cierre: {cierre_excel} | Vencimiento: {vencimiento_excel}")
+
+cargar_datos_mysql(df_compras, cierre_excel, vencimiento_excel)
